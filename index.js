@@ -782,6 +782,97 @@ app.post("/api/transfer-hearts", async (req, res) => {
   }
 });
 
+
+// ========================
+// Auto Scheduler for Level 1 & Level 2 Notifications (30m, 10m, 5m)
+// ========================
+async function sendPushToAllActiveTokens(title, body, url = "./index.html") {
+  if (!db) return;
+  try {
+    const [usersSnap, tokensSnap] = await Promise.all([
+      db.ref("users").once("value"),
+      db.ref("fcmTokens").once("value")
+    ]);
+    const users = usersSnap.val() || {};
+    const fcmTokensNode = tokensSnap.val() || {};
+    const seen = new Set();
+    const tokens = [];
+
+    const addTok = (t) => {
+      const clean = typeof t === "string" ? t.trim() : "";
+      if (clean && !seen.has(clean)) { seen.add(clean); tokens.push(clean); }
+    };
+    Object.values(users).forEach((u) => { if (u && u.notifPermission === "granted") addTok(u.fcmToken); });
+    Object.values(fcmTokensNode).forEach((val) => addTok(typeof val === "string" ? val : (val && (val.token || val.fcmToken))));
+
+    if (!tokens.length) return;
+    await admin.messaging().sendEachForMulticast({
+      notification: { title: String(title), body: String(body) },
+      webpush: {
+        notification: { title: String(title), body: String(body), icon: "./app-icon-192.png", dir: "rtl", lang: "ku" },
+        fcmOptions: { link: String(url) }
+      },
+      data: { title: String(title), body: String(body), url: String(url), timestamp: String(Date.now()) },
+      tokens
+    });
+    console.log(`[AUTO-PUSH] Sent "${title}" to ${tokens.length} tokens`);
+  } catch (err) {
+    console.error("[AUTO-PUSH] Error:", err.message);
+  }
+}
+
+async function checkScheduledLevelNotifications() {
+  if (!db) return;
+  try {
+    const snap = await db.ref("levels").once("value");
+    const levels = snap.val() || {};
+    const now = Date.now();
+
+    for (const key of ["level1", "level2"]) {
+      const lv = levels[key];
+      if (!lv || lv.status !== "scheduled" || !lv.startTime) continue;
+
+      const startTs = new Date(lv.startTime).getTime();
+      if (isNaN(startTs) || startTs <= now) continue;
+
+      const diffMin = (startTs - now) / 60000;
+      const sentFlags = lv.autoNotifsSent || {};
+      const sessionKey = String(lv.startTime).replace(/[^a-zA-Z0-9]/g, "_");
+      const title = lv.title || (key === "level1" ? "ئاستی یەکەم" : "ئاستی دووەم");
+
+      // ٣٠ خولەک پێش دەستپێکردن
+      if (diffMin <= 30 && diffMin > 10 && !sentFlags[`${sessionKey}_30m`]) {
+        await db.ref(`levels/${key}/autoNotifsSent/${sessionKey}_30m`).set(now);
+        await sendPushToAllActiveTokens(
+          `⏰ ${title}`,
+          `ئاگاداربە! تەنیا ٣٠ خولەک ماوە بۆ دەستپێکردنی ${title}.`
+        );
+      }
+      // ١٠ خولەک پێش دەستپێکردن
+      else if (diffMin <= 10 && diffMin > 5 && !sentFlags[`${sessionKey}_10m`]) {
+        await db.ref(`levels/${key}/autoNotifsSent/${sessionKey}_10m`).set(now);
+        await sendPushToAllActiveTokens(
+          `⏳ ${title}`,
+          `تەنیا ١٠ خولەک ماوە بۆ دەستپێکردنی ${title}! خۆت ئامادە بکە.`
+        );
+      }
+      // ٥ خولەک پێش دەستپێکردن
+      else if (diffMin <= 5 && diffMin > 0.5 && !sentFlags[`${sessionKey}_5m`]) {
+        await db.ref(`levels/${key}/autoNotifsSent/${sessionKey}_5m`).set(now);
+        await sendPushToAllActiveTokens(
+          `🔥 ${title} ئامادەیە!`,
+          `تەنیا ٥ خولەک ماوە! ئێستا وەرە ناو بەرنامە و بۆکسەکە بکەرەوە.`
+        );
+      }
+    }
+  } catch (err) {
+    console.error("[SCHEDULER] Error:", err.message);
+  }
+}
+
+// پشکنینی کاتی ئاستی ١ و ٢ هەر ٣٠ چرکە جارێک
+setInterval(checkScheduledLevelNotifications, 30 * 1000);
+
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`push-server running on port ${PORT}`);
 });
