@@ -283,8 +283,12 @@ async function handleSendPush(req, res) {
       await Promise.allSettled(cleanupPromises);
     }
 
+    const errors = [...new Set(response.responses.filter((r) => r.error).map((r) => r.error.code))];
+    console.log(`[PUSH] sent=${response.successCount} failed=${response.failureCount} ${errors.join(" ")}`);
+
     return res.json({
       success: true,
+      errors,
       sentCount: response.successCount,
       failedCount: response.failureCount,
       cleanedTokens: cleanupPromises.length
