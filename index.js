@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
@@ -15,9 +16,9 @@ const SMS_WEBHOOK_SECRET = (process.env.SMS_WEBHOOK_SECRET || "").trim();
 const BULKSMSIRAQ_API_KEY = (process.env.BULKSMSIRAQ_API_KEY || "").trim();
 const BULKSMSIRAQ_SENDER_ID = (process.env.BULKSMSIRAQ_SENDER_ID || "xallat").trim();
 const FIREBASE_DB_URL = (process.env.FIREBASE_DB_URL || "").trim();
-const MAX_HEARTS = Number(process.env.MAX_HEARTS || 100);
-const REFERRAL_REWARD_IQD = Number(process.env.REFERRAL_REWARD_IQD || 500);
-const MIN_REDEEM_IQD = Number(process.env.MIN_REDEEM_IQD || 3000);
+const MAX_HEARTS = Number(process.env.MAX_HEARTS || 10);
+const OTP_MAX_PER_HOUR = Number(process.env.OTP_MAX_PER_HOUR || 100); // سنووری گشتی
+const OTP_MAX_ATTEMPTS = 5;
 
 // ========================
 // Firebase Admin Setup
@@ -71,7 +72,7 @@ function toIraq964(phone) {
 }
 
 function generateOtpCode() {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  return String(crypto.randomInt(100000, 1000000));
 }
 
 function extractAmountFromSms(text) {
@@ -87,7 +88,9 @@ function extractAmountFromSms(text) {
 }
 
 function isAuthorizedSecret(req) {
-  const expectedSecret = SMS_WEBHOOK_SECRET || "XALAT_SMS_WEBHOOK_SECRET";
+  // نهێنی بنەڕەتی ئاشکرایە، بۆیە وەرناگیرێت
+  if (!SMS_WEBHOOK_SECRET || SMS_WEBHOOK_SECRET === "XALAT_SMS_WEBHOOK_SECRET") return false;
+  const expectedSecret = SMS_WEBHOOK_SECRET;
   const incomingSecret = String(
     req.headers["x-webhook-secret"] ||
       req.query.secret ||
@@ -95,18 +98,6 @@ function isAuthorizedSecret(req) {
       ""
   ).trim();
   return incomingSecret === expectedSecret;
-}
-
-// خوێندنەوەی نرخی هەر دڵێک لە Firebase (بۆ داشکاندن لە ئەدمینەوە)
-async function getHeartPriceFromDb() {
-  if (!db) return 500;
-  try {
-    const snap = await db.ref("settings/heartPrice").once("value");
-    const val = Number(snap.val());
-    return val > 0 ? val : 500;
-  } catch (_) {
-    return 500;
-  }
 }
 
 // ناردنی کۆد لە ڕێگەی BulkSMSIraq (v5 OTP API - WhatsApp + SMS fallback)
@@ -173,16 +164,29 @@ async function findUserKeyByPhoneOrId(dbRef, { phone, userId }) {
 // ========================
 // Push Handler
 // ========================
+const APP_URL = (process.env.APP_URL || "https://mychancewin.github.io/xalat/").trim();
+
+async function isAdminRequest(req) {
+  const token = String(req.headers.authorization || "").replace(/^Bearer /, "");
+  if (!token || !db) return false;
+  try {
+    const { uid } = await admin.auth().verifyIdToken(token);
+    return (await db.ref(`admins/${uid}`).once("value")).val() === true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function handleSendPush(req, res) {
   try {
-    if (!isAuthorizedSecret(req)) {
+    if (!isAuthorizedSecret(req) && !(await isAdminRequest(req))) {
       return res.status(403).json({ success: false, message: "Unauthorized" });
     }
     if (!db) {
       return res.status(500).json({ success: false, message: "Firebase ئامادە نییە" });
     }
 
-    const { title, body, url = "./index.html", targetPhone, targetUserId } = req.body || {};
+    const { title, body, url = APP_URL, targetPhone, targetUserId } = req.body || {};
     if (!title || !body) {
       return res.status(400).json({ success: false, message: "title و body پێویستن." });
     }
@@ -243,7 +247,7 @@ async function handleSendPush(req, res) {
           dir: "rtl",
           lang: "ku"
         },
-        fcmOptions: { link: String(url) }
+        fcmOptions: { link: /^https:/.test(url) ? String(url) : APP_URL }
       },
       data: {
         title: String(title),
@@ -303,20 +307,43 @@ app.get("/", (req, res) => {
   });
 });
 
+// سنووری ناردنی کۆد (لە میمۆریدا)
+const otpHistory = new Map(); // phone -> [timestamps]
+let otpGlobal = [];
+function allowOtp(phone) {
+  const now = Date.now();
+  const hourAgo = now - 60 * 60 * 1000;
+  otpGlobal = otpGlobal.filter((t) => t > hourAgo);
+  for (const [k, v] of otpHistory) {
+    if (!v.some((t) => t > hourAgo)) otpHistory.delete(k);
+  }
+  const list = (otpHistory.get(phone) || []).filter((t) => t > hourAgo);
+  if (otpGlobal.length >= OTP_MAX_PER_HOUR) return false;
+  if (list.length >= 5) return false;
+  if (list.length && now - list[list.length - 1] < 60 * 1000) return false;
+  list.push(now);
+  otpHistory.set(phone, list);
+  otpGlobal.push(now);
+  return true;
+}
+
 // 1) Send OTP (BulkSMSIraq v5 - WhatsApp یەکەم، SMS جێگرەوە)
 app.post("/api/send-otp", async (req, res) => {
   try {
     const { phone, e164Phone, purpose = "register", channel = "whatsapp" } = req.body || {};
     const norm = normalizeIraqPhone(phone || e164Phone);
-    if (!norm || norm.length < 10) {
+    if (!/^7\d{9}$/.test(norm)) {
       return res.status(400).json({ success: false, message: "ژمارەی مۆبایل هەڵەیە" });
+    }
+    if (!allowOtp(norm)) {
+      return res.status(429).json({ success: false, message: "داواکاری زۆرە، تکایە دواتر هەوڵبدەوە." });
     }
 
     const finalE164 = toE164Iraq(norm);
     const code = generateOtpCode();
     const expiresAt = Date.now() + 5 * 60 * 1000;
 
-    console.log(`[OTP] New request -> phone: 0${norm} | channel: ${channel} | code: ${code}`);
+    console.log(`[OTP] New request -> phone: 0${norm} | channel: ${channel}`);
 
     if (db) {
       await db.ref(`otp_codes/${norm}`).set({
@@ -342,8 +369,7 @@ app.post("/api/send-otp", async (req, res) => {
       console.error("[OTP] FAILED:", sendResult.error || sendResult.data);
       return res.status(502).json({
         success: false,
-        message: "ناردنی کۆدی دڵنیایی سەرکەوتوو نەبوو",
-        error: sendResult.error || sendResult.data
+        message: "ناردنی کۆدی دڵنیایی سەرکەوتوو نەبوو"
       });
     }
 
@@ -363,7 +389,7 @@ app.post("/api/send-otp", async (req, res) => {
 // 2) Verify OTP
 app.post("/api/verify-otp", async (req, res) => {
   try {
-    const { phone, e164Phone, code } = req.body || {};
+    const { phone, e164Phone, code, purpose = "register" } = req.body || {};
     const norm = normalizeIraqPhone(phone || e164Phone);
     const cleanCode = String(code || "").trim();
 
@@ -376,17 +402,18 @@ app.post("/api/verify-otp", async (req, res) => {
 
     const ref = db.ref(`otp_codes/${norm}`);
     const snap = await ref.once("value");
-    const record = snap.val();
-
-    if (!record) {
+    if (!snap.val()) {
       return res.status(400).json({ success: false, message: "هیچ کۆدێک بۆ ئەم ژمارەیە نەدۆزرایەوە" });
     }
-    if (Date.now() > Number(record.expiresAt || 0)) {
+
+    // هەوڵەکە پێش بەراوردکردن دەژمێردرێت، بۆ ڕێگری لە هەوڵی هاوکات
+    const tx = await ref.child("attempts").transaction((n) => (Number(n) || 0) + 1);
+    const record = snap.val();
+    if (Date.now() > Number(record.expiresAt || 0) || Number(tx.snapshot.val()) > OTP_MAX_ATTEMPTS) {
       await ref.remove();
-      return res.status(400).json({ success: false, message: "کاتی کۆدی دڵنیایی بەسەرچووە" });
+      return res.status(400).json({ success: false, message: "کۆدەکە بەسەرچووە، کۆدێکی نوێ داوا بکە" });
     }
-    if (String(record.code) !== cleanCode) {
-      await ref.update({ attempts: Number(record.attempts || 0) + 1 });
+    if (String(record.code) !== cleanCode || record.purpose !== purpose) {
       return res.status(400).json({ success: false, message: "کۆدی دڵنیایی هەڵەیە" });
     }
 
@@ -447,50 +474,6 @@ app.post("/api/register-fcm-token", async (req, res) => {
 app.post("/api/send-push", handleSendPush);
 app.post("/send-notification", handleSendPush);
 
-// 5) Heart Balance Purchase Request
-app.post("/api/heart-balance-request", async (req, res) => {
-  try {
-    const payload = req.body || {};
-    const reqId = String(payload.reqId || `req_${Date.now()}`).trim();
-    const userId = String(payload.userId || "").trim();
-    const senderNorm = normalizeIraqPhone(payload.senderPhone || payload.senderE164);
-    const receiverNorm = normalizeIraqPhone(payload.receiverPhone || payload.receiverE164);
-    const hearts = Number(payload.hearts || 0);
-    const amount = Number(payload.amount || 0);
-
-    if (!userId || hearts <= 0 || amount <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: "زانیارییەکانی داواکاری (userId / hearts / amount) تەواو نین"
-      });
-    }
-
-    const record = {
-      reqId,
-      userId,
-      userName: payload.userName || "",
-      accountPhone: normalizeIraqPhone(payload.accountPhone),
-      senderPhone: senderNorm,
-      receiverPhone: receiverNorm,
-      hearts,
-      amount,
-      paymentMethod: payload.paymentMethod || "باڵانس / مۆبایل",
-      status: "pending",
-      timestamp: Number(payload.timestamp || Date.now()),
-      createdAt: Date.now()
-    };
-
-    if (db) {
-      await db.ref(`heartRequests/${reqId}`).set(record);
-    }
-
-    res.json({ success: true, reqId, status: "pending" });
-  } catch (err) {
-    console.error("heart-balance-request error:", err);
-    res.status(500).json({ success: false, message: "هەڵەی سێرڤەر لە تۆمارکردنی داواکاری" });
-  }
-});
-
 // 6) SMS Forwarder Webhook
 app.post("/api/sms-webhook", async (req, res) => {
   try {
@@ -530,7 +513,7 @@ app.post("/api/sms-webhook", async (req, res) => {
     const reqSnap = await db
       .ref("heartRequests")
       .orderByChild("status")
-      .equalTo("pending")
+      .equalTo("چاوەڕوانە")
       .once("value");
 
     const pendingObj = reqSnap.val() || {};
@@ -541,14 +524,10 @@ app.post("/api/sms-webhook", async (req, res) => {
     let matchedReq = null;
 
     if (senderNorm) {
-      const exactSender = pendingList.filter((r) => r.senderPhone === senderNorm);
+      const exactSender = pendingList.filter((r) => normalizeIraqPhone(r.senderPhone) === senderNorm);
       if (exactSender.length === 1) {
         matchedReq = exactSender[0];
       }
-    }
-
-    if (!matchedReq && pendingList.length === 1) {
-      matchedReq = pendingList[0];
     }
 
     if (!matchedReq) {
@@ -562,8 +541,8 @@ app.post("/api/sms-webhook", async (req, res) => {
     }
 
     const userKey = await findUserKeyByPhoneOrId(db, {
-      phone: matchedReq.accountPhone || matchedReq.senderPhone,
-      userId: matchedReq.userId
+      phone: matchedReq.targetUserPhone,
+      userId: matchedReq.targetUserId
     });
 
     if (!userKey) {
@@ -571,14 +550,14 @@ app.post("/api/sms-webhook", async (req, res) => {
         success: true,
         matched: false,
         reason: "user_not_found",
-        reqId: matchedReq.reqId,
+        reqId: matchedReq.id,
         logId,
         amount
       });
     }
 
-    await db.ref(`heartRequests/${matchedReq.reqId}`).update({
-      status: "approved",
+    await db.ref(`heartRequests/${matchedReq.id}`).update({
+      status: "پەسەندکرا",
       approvedAt: now,
       matchedSmsLogId: logId,
       resolvedUserKey: userKey
@@ -593,9 +572,9 @@ app.post("/api/sms-webhook", async (req, res) => {
     res.json({
       success: true,
       matched: true,
-      reqId: matchedReq.reqId,
+      reqId: matchedReq.id,
       userKey,
-      userId: matchedReq.userId,
+      userId: matchedReq.targetUserId,
       heartsAdded: matchedReq.hearts,
       maxHearts: MAX_HEARTS,
       logId
@@ -606,187 +585,10 @@ app.post("/api/sms-webhook", async (req, res) => {
   }
 });
 
-// 7) Redeem Referral Code (500 IQD per invite)
-app.post("/api/apply-referral", async (req, res) => {
-  try {
-    const { newPhone, inviteCode } = req.body || {};
-    const normNew = normalizeIraqPhone(newPhone);
-    const cleanCode = String(inviteCode || "").trim().toUpperCase();
-
-    if (!normNew || !cleanCode) {
-      return res.status(400).json({ success: false, message: "ژمارەی نوێ یان کۆدی بانگهێشت بەتاڵە" });
-    }
-    if (!db) {
-      return res.status(500).json({ success: false, message: "Firebase ئامادە نییە" });
-    }
-
-    const usedSnap = await db.ref(`referralsUsed/${normNew}`).once("value");
-    if (usedSnap.exists()) {
-      return res.status(400).json({ success: false, message: "ئەم ژمارەیە پێشتر کۆدی بانگهێشتی بەکارهێناوە" });
-    }
-
-    const usersSnap = await db.ref("users").once("value");
-    const users = usersSnap.val() || {};
-    let inviterKey = null;
-    let inviterData = null;
-
-    for (const [key, u] of Object.entries(users)) {
-      if (!u) continue;
-      const uCode = String(u.inviteCode || u.id || "").trim().toUpperCase();
-      if (uCode && uCode === cleanCode) {
-        inviterKey = key;
-        inviterData = u;
-        break;
-      }
-    }
-
-    if (!inviterKey) {
-      return res.status(404).json({ success: false, message: "کۆدی بانگهێشت نەدۆزرایەوە" });
-    }
-    if (normalizeIraqPhone(inviterData.phone) === normNew) {
-      return res.status(400).json({ success: false, message: "ناتوانیت کۆدی خۆت بەکاربهێنیت" });
-    }
-
-    const now = Date.now();
-    await db.ref(`users/${inviterKey}/walletBalance`).transaction((curr) => (Number(curr) || 0) + REFERRAL_REWARD_IQD);
-    await db.ref(`users/${inviterKey}/inviteCount`).transaction((curr) => (Number(curr) || 0) + 1);
-
-    await db.ref(`referralsUsed/${normNew}`).set({
-      inviterKey,
-      inviteCode: cleanCode,
-      rewardAmount: REFERRAL_REWARD_IQD,
-      createdAt: now
-    });
-
-    res.json({
-      success: true,
-      message: `${REFERRAL_REWARD_IQD} دینار خرایە سەر باڵانسی خاوەنی کۆدەکە`,
-      rewardAmount: REFERRAL_REWARD_IQD
-    });
-  } catch (err) {
-    console.error("apply-referral error:", err);
-    res.status(500).json({ success: false, message: "هەڵەی سێرڤەر لە بەکارهێنانی کۆدی بانگهێشت" });
-  }
-});
-
-// 8) Buy Hearts with Referral Wallet Balance (Min 3,000 IQD -> adds to locked referralHearts)
-app.post("/api/buy-hearts-with-balance", async (req, res) => {
-  try {
-    const { buyerPhone, buyerUserId, hearts } = req.body || {};
-    const heartsNum = Number(hearts || 0);
-
-    if (heartsNum <= 0) {
-      return res.status(400).json({ success: false, message: "ژمارەی دڵ هەڵەیە" });
-    }
-    if (!db) {
-      return res.status(500).json({ success: false, message: "Firebase ئامادە نییە" });
-    }
-
-    const buyerKey = await findUserKeyByPhoneOrId(db, { phone: buyerPhone, userId: buyerUserId });
-    if (!buyerKey) {
-      return res.status(404).json({ success: false, message: "هەژماری بەکارهێنەر نەدۆزرایەوە" });
-    }
-
-    const currentBalSnap = await db.ref(`users/${buyerKey}/walletBalance`).once("value");
-    const currentBal = Number(currentBalSnap.val() || 0);
-
-    if (currentBal < MIN_REDEEM_IQD) {
-      return res.status(400).json({
-        success: false,
-        message: `باڵانسەکەت بگەیەنە ${MIN_REDEEM_IQD} دینار بۆ ئەوەی بتوانیت بیگۆڕیتەوە بە دڵی سوور.`
-      });
-    }
-
-    const heartPrice = await getHeartPriceFromDb();
-    const totalPrice = heartsNum * heartPrice;
-
-    const balanceRef = db.ref(`users/${buyerKey}/walletBalance`);
-    const txResult = await balanceRef.transaction((current) => {
-      const bal = Number(current) || 0;
-      if (bal < totalPrice) return;
-      return bal - totalPrice;
-    });
-
-    if (!txResult.committed) {
-      return res.status(400).json({ success: false, message: "باڵانسی پێویستت نییە بۆ ئەم کڕینە" });
-    }
-
-    // زیادکردن بۆ referralHearts (تەنیا بۆ یاریکردن و ناتوانرێت بنێردرێت بۆ کەسی تر)
-    const refHeartsRef = db.ref(`users/${buyerKey}/referralHearts`);
-    await refHeartsRef.transaction((current) => (Number(current) || 0) + heartsNum);
-
-    res.json({
-      success: true,
-      heartsAdded: heartsNum,
-      spentAmount: totalPrice,
-      heartPriceUsed: heartPrice,
-      newBalance: txResult.snapshot.val()
-    });
-  } catch (err) {
-    console.error("buy-hearts-with-balance error:", err);
-    res.status(500).json({ success: false, message: "هەڵەی سێرڤەر لە کڕینی دڵ بە باڵانس" });
-  }
-});
-
-// 9) Transfer Purchased Hearts Only (Locks referralHearts)
-app.post("/api/transfer-hearts", async (req, res) => {
-  try {
-    const { senderPhone, senderUserId, receiverPhone, receiverUserId, amount } = req.body || {};
-    const transferNum = Number(amount || 0);
-
-    if (transferNum <= 0) {
-      return res.status(400).json({ success: false, message: "ژمارەی دڵ هەڵەیە" });
-    }
-    if (!db) {
-      return res.status(500).json({ success: false, message: "Firebase ئامادە نییە" });
-    }
-
-    const senderKey = await findUserKeyByPhoneOrId(db, { phone: senderPhone, userId: senderUserId });
-    const receiverKey = await findUserKeyByPhoneOrId(db, { phone: receiverPhone, userId: receiverUserId });
-
-    if (!senderKey) return res.status(404).json({ success: false, message: "هەژماری نێرەر نەدۆزرایەوە" });
-    if (!receiverKey) return res.status(404).json({ success: false, message: "هەژماری وەرگر نەدۆزرایەوە" });
-    if (senderKey === receiverKey) return res.status(400).json({ success: false, message: "ناتوانیت دڵ بۆ خۆت بنێریت" });
-
-    const senderSnap = await db.ref(`users/${senderKey}`).once("value");
-    const senderData = senderSnap.val() || {};
-    const purchasedHearts = Number(senderData.hearts || 0);
-
-    if (transferNum > purchasedHearts) {
-      return res.status(400).json({
-        success: false,
-        message: `لە ${purchasedHearts} دڵ زیاتر ناتوانیت بنێریت؛ چونکە ئەوانی تر لە ڕێگەی بانگەشە و بانگهێشتەوە بەدەست هێنراون و تەنیا خۆت دەتوانیت یارییان پێ بکەیت.`
-      });
-    }
-
-    const txResult = await db.ref(`users/${senderKey}/hearts`).transaction((curr) => {
-      const val = Number(curr) || 0;
-      if (val < transferNum) return;
-      return val - transferNum;
-    });
-
-    if (!txResult.committed) {
-      return res.status(400).json({ success: false, message: "دڵی کڕدراوی پێویستت نییە" });
-    }
-
-    await db.ref(`users/${receiverKey}/hearts`).transaction((curr) => Math.min((Number(curr) || 0) + transferNum, MAX_HEARTS));
-
-    res.json({
-      success: true,
-      transferred: transferNum,
-      remainingPurchasedHearts: txResult.snapshot.val()
-    });
-  } catch (err) {
-    console.error("transfer-hearts error:", err);
-    res.status(500).json({ success: false, message: "هەڵەی سێرڤەر لە ناردنی دڵ" });
-  }
-});
-
-
 // ========================
 // Auto Scheduler for Level 1 & Level 2 Notifications (30m, 10m, 5m)
 // ========================
-async function sendPushToAllActiveTokens(title, body, url = "./index.html") {
+async function sendPushToAllActiveTokens(title, body, url = APP_URL) {
   if (!db) return;
   try {
     const [usersSnap, tokensSnap] = await Promise.all([
@@ -832,7 +634,10 @@ async function checkScheduledLevelNotifications() {
       const lv = levels[key];
       if (!lv || lv.status !== "scheduled" || !lv.startTime) continue;
 
-      const startTs = new Date(lv.startTime).getTime();
+      // کاتەکە بە کاتی عێراق (+03:00) تۆمارکراوە، سێرڤەریش UTC ـە
+      const raw = String(lv.startTime);
+      const hasZone = /(Z|[+-]\d{2}:?\d{2})$/.test(raw);
+      const startTs = new Date(hasZone ? raw : `${raw}+03:00`).getTime();
       if (isNaN(startTs) || startTs <= now) continue;
 
       const diffMin = (startTs - now) / 60000;
@@ -872,6 +677,8 @@ async function checkScheduledLevelNotifications() {
 
 // پشکنینی کاتی ئاستی ١ و ٢ هەر ٣٠ چرکە جارێک
 setInterval(checkScheduledLevelNotifications, 30 * 1000);
+
+if (db) require("./match")(app, db);
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`push-server running on port ${PORT}`);
