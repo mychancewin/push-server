@@ -682,7 +682,10 @@ async function checkScheduledLevelNotifications() {
 // پشکنینی کاتی ئاستی ١ و ٢ هەر ٣٠ چرکە جارێک
 setInterval(checkScheduledLevelNotifications, 30 * 1000);
 
-if (db) require("./match")(app, db);
+if (db) {
+  require("./account")(app, db);
+  require("./match")(app, db);
+}
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`push-server running on port ${PORT}`);

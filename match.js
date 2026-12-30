@@ -1,3 +1,4 @@
+const { verifyPin } = require("./account");
 // دادوەری پێشبڕکێی ئاستی ١ و ٢: سێرڤەر وەڵامەکان دەپشکنێت و براوە دیاری دەکات
 const crypto = require("crypto");
 
@@ -6,6 +7,7 @@ const LOCK_MS = Number(process.env.LOCK_MS ?? 45000); // ٤٥ چرکەی کۆت�
 const LOBBY_MS = 60 * 60 * 1000; // ١ کاتژمێر پێش دەستپێک دەرگا دەکرێتەوە
 const REVEAL_MS = Number(process.env.REVEAL_MS || 9000); // کاتی بینینی وەڵام و بەکارهێنانی دڵ
 const GRACE_MS = 800;
+const MAX_HEARTS = Number(process.env.MAX_HEARTS || 10);
 
 function heartCost(level, n) {
   if (level === "level1") return n <= 4 ? 1 : n <= 9 ? 3 : 5;
@@ -45,9 +47,10 @@ module.exports = function setupMatches(app, db) {
     const id = matchId(level, lv.startTime);
     if (matches.has(id)) return matches.get(id);
     const now = Date.now();
-    if (now < startTs - LOBBY_MS || now > startTs + 60 * 1000) return null;
+    if (now > startTs + 60 * 1000) { await closeLevel(level, id); return null; } // کاتەکەی تێپەڕیوە
+    if (now < startTs - LOBBY_MS) return null;
     const old = (await db.ref(`matches/${id}`).once("value")).val();
-    if (old && old.phase !== "lobby") return null; // پێشتر کراوە
+    if (old && old.phase !== "lobby") { await closeLevel(level, id); return null; } // پێشتر کراوە
     if (matches.has(id)) return matches.get(id);
     const winnersWanted = level === "level1" ? 1 : Math.min(3, Math.max(1, parseInt(lv.winnersCount, 10) || 1));
     const m = { id, level, startTs, title: lv.title || level, winnersWanted, players: new Map(),
@@ -84,6 +87,14 @@ module.exports = function setupMatches(app, db) {
       q: q.q, options: q.options, correct: Number(q.correct), counts, endsAt: m.deadline });
   }
 
+  // دوای دیاریکردنی براوە ئاستەکە دادەخرێت (مەگەر ئەدمین کاتێکی نوێی دانابێت)
+  async function closeLevel(level, id) {
+    const lv = (await db.ref(`levels/${level}`).once("value")).val();
+    if (lv && lv.status === "scheduled" && matchId(level, lv.startTime) === id) {
+      await db.ref(`levels/${level}`).update({ status: "closed", updatedAt: Date.now() });
+    }
+  }
+
   async function finish(m, winners) {
     m.phase = "finished";
     const now = Date.now();
@@ -96,6 +107,7 @@ module.exports = function setupMatches(app, db) {
         correctCount: p.correctCount, totalQuestions: m.index + 1, isWinner: won.has(p.key), timestamp: now };
     }
     if (m.players.size) await db.ref("participations").update(rows);
+    await closeLevel(m.level, m.id);
     setTimeout(() => matches.delete(m.id), 10 * 60 * 1000).unref();
   }
 
@@ -156,24 +168,58 @@ module.exports = function setupMatches(app, db) {
     const p = m && [...m.players.values()].find((x) => x.token === body.token);
     return { m, p };
   }
+  async function checkPin(phone, pin, res) {
+    const tries = attempts.get(phone) || { n: 0, at: Date.now() };
+    if (Date.now() - tries.at > 15 * 60 * 1000) { tries.n = 0; tries.at = Date.now(); }
+    if (tries.n >= 8) { fail(res, 429, "هەوڵی زۆر، دواتر وەرە."); return null; }
+    const user = (await db.ref(`users/${phone}`).once("value")).val();
+    if (!user || !(await verifyPin(db, phone, pin))) {
+      tries.n++; attempts.set(phone, tries);
+      fail(res, 403, "تکایە دەرچوو و دووبارە بچۆ ژوورەوە.");
+      return null;
+    }
+    return user;
+  }
   async function status(m, p) {
     const hearts = Number((await db.ref(`users/${p.key}/hearts`).once("value")).val()) || 0;
     const needsHeart = m.phase === "reveal" && p.alive && !p.correct && !p.revived;
     return { success: true, alive: p.alive, needsHeart, cost: needsHeart ? heartCost(m.level, m.index + 1) : 0, hearts };
   }
 
+  // ئاستی سێیەم: سێرڤەر دڵەکە دەبەخشێت و کاتێک تەواو بوون ئاستەکە دادەخات
+  route("/api/level3/claim", async (b, res) => {
+    const phone = String(b.phone || "");
+    if (!/^07\d{9}$/.test(phone)) return fail(res, 400, "داواکاری هەڵەیە");
+    const user = await checkPin(phone, b.pin, res);
+    if (!user) return;
+    const lv = (await db.ref("levels/level3").once("value")).val();
+    if (!lv || lv.status === "closed") return fail(res, 409, "خەڵاتی ئەم خولە تەواو بووە.");
+    const sid = String(lv.sessionId || lv.startTime || "default_session");
+    const limit = Math.max(1, parseInt(lv.heartsLimit, 10) || 10);
+    let outcome = "full", count = 0;
+    await db.ref(`levels/level3/sessionRewards/${sid}`).transaction((cur) => {
+      const list = cur || {};
+      count = Object.keys(list).length;
+      if (list[phone]) { outcome = "already"; return list; }
+      if (count >= limit) { outcome = "full"; return list; }
+      outcome = "won"; count++;
+      return { ...list, [phone]: { name: user.name || "", id: user.id || "", ts: Date.now() } };
+    });
+    let hearts = Number(user.hearts) || 0;
+    if (outcome === "won") {
+      const tx = await db.ref(`users/${phone}/hearts`).transaction((h) => Math.min(MAX_HEARTS, (Number(h) || 0) + 1));
+      hearts = Number(tx.snapshot.val()) || 0;
+    }
+    if (count >= limit) await db.ref("levels/level3").update({ status: "closed", updatedAt: Date.now() });
+    res.json({ success: true, outcome, hearts });
+  });
+
   route("/api/match/join", async (b, res) => {
     const level = LEVELS.includes(b.level) ? b.level : null;
     const phone = String(b.phone || "");
     if (!level || !/^07\d{9}$/.test(phone)) return fail(res, 400, "داواکاری هەڵەیە");
-    const tries = attempts.get(phone) || { n: 0, at: Date.now() };
-    if (Date.now() - tries.at > 15 * 60 * 1000) { tries.n = 0; tries.at = Date.now(); }
-    if (tries.n >= 8) return fail(res, 429, "هەوڵی زۆر، دواتر وەرە.");
-    const user = (await db.ref(`users/${phone}`).once("value")).val();
-    if (!user || String(user.pin) !== String(b.pin)) {
-      tries.n++; attempts.set(phone, tries);
-      return fail(res, 403, "تکایە دەرچوو و دووبارە بچۆ ژوورەوە.");
-    }
+    const user = await checkPin(phone, b.pin, res);
+    if (!user) return;
     let m = await ensureMatch(level);
     if (!m) {
       // پێشبڕکێی دەستپێکردوو
