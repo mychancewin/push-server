@@ -12,6 +12,8 @@ const MAX_FAILS = 8;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
 
 const failures = new Map(); // phone -> { n, at }
+const SESSION_MS = 90 * 24 * 3600 * 1000;
+const sha = (t) => crypto.createHash("sha256").update(String(t)).digest("hex");
 
 const normPhone = (p) => {
   const s = String(p || "").replace(/\D/g, "").replace(/^964/, "").replace(/^0/, "");
@@ -33,6 +35,26 @@ async function checkHash(pin, rec) {
   const key = (await scrypt(String(pin), rec.salt, 32)).toString("hex");
   const a = Buffer.from(key), b = Buffer.from(String(rec.hash));
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+// تۆکنی کاتی: سێرڤەر تەنها hash ی تۆکن هەڵدەگرێت
+async function createSession(db, phone) {
+  const token = crypto.randomBytes(32).toString("hex");
+  await db.ref(`authSessions/${sha(token)}`).set({ phone, exp: Date.now() + SESSION_MS });
+  return token;
+}
+async function verifySession(db, phone, token) {
+  if (!token) return false;
+  const rec = (await db.ref(`authSessions/${sha(token)}`).once("value")).val();
+  return !!rec && rec.phone === phone && Number(rec.exp) > Date.now();
+}
+async function dropSession(db, token) {
+  if (token) await db.ref(`authSessions/${sha(token)}`).remove();
+}
+async function dropAllSessions(db, phone) {
+  const all = (await db.ref("authSessions").once("value")).val() || {};
+  for (const [h, rec] of Object.entries(all)) {
+    if (rec && rec.phone === phone) await db.ref(`authSessions/${h}`).remove();
+  }
 }
 async function setPin(db, phone, pin) {
   const { hash, salt } = await hashPin(pin);
@@ -77,11 +99,13 @@ function registerAccount(app, db) {
   async function authed(req, res) {
     const phone = normPhone(req.body && req.body.phone);
     const pin = String((req.body && req.body.pin) || "");
-    if (!phone || !pin) { res.status(400).json({ success: false, message: "داواکاری هەڵەیە" }); return null; }
+    const token = String((req.body && req.body.token) || "");
+    if (!phone || (!pin && !token)) { res.status(400).json({ success: false, message: "داواکاری هەڵەیە" }); return null; }
     const f = failGuard(phone);
     if (f.n >= MAX_FAILS) { res.status(429).json({ success: false, message: "هەوڵی زۆر، دواتر وەرە." }); return null; }
     const user = (await db.ref(`users/${phone}`).once("value")).val();
-    if (!user || !(await verifyPin(db, phone, pin))) {
+    const ok = token ? await verifySession(db, phone, token) : (!!user && (await verifyPin(db, phone, pin)));
+    if (!user || !ok) {
       f.n++;
       res.status(403).json({ success: false, message: "تکایە دەرچوو و دووبارە بچۆ ژوورەوە." });
       return null;
@@ -118,10 +142,20 @@ function registerAccount(app, db) {
         return fail(res, 403, "ژمارەی مۆبایل یان وشەی نهێنی هەڵەیە.");
       }
       f.n = 0;
-      res.json({ success: true, user: publicUser(user) });
+      const token = await createSession(db, phone);
+      res.json({ success: true, token, user: publicUser(user) });
     } catch (err) {
       console.error("login error:", err);
       fail(res, 500, "هەڵە لە چوونەژوورەوە");
+    }
+  });
+
+  app.post("/api/account/logout", async (req, res) => {
+    try {
+      await dropSession(db, String((req.body && req.body.token) || ""));
+      res.json({ success: true });
+    } catch (err) {
+      fail(res, 500, "هەڵە");
     }
   });
 
@@ -185,6 +219,7 @@ function registerAccount(app, db) {
       if (!(await consumeOtp(phone, "reset", b.code))) return fail(res, 400, "کۆدی دڵنیایی هەڵەیە یان بەسەرچووە");
       await setPin(db, phone, newPin);
       await db.ref(`users/${phone}/pin`).remove();
+      await dropAllSessions(db, phone);
       await db.ref(`users/${phone}`).update({ phoneVerified: true });
       res.json({ success: true });
     } catch (err) {
@@ -292,4 +327,5 @@ function registerAccount(app, db) {
 
 module.exports = registerAccount;
 module.exports.verifyPin = verifyPin;
+module.exports.verifySession = verifySession;
 module.exports.normPhone = normPhone;

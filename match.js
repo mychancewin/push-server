@@ -1,4 +1,4 @@
-const { verifyPin } = require("./account");
+const { verifyPin, verifySession } = require("./account");
 // دادوەری پێشبڕکێی ئاستی ١ و ٢: سێرڤەر وەڵامەکان دەپشکنێت و براوە دیاری دەکات
 const crypto = require("crypto");
 
@@ -168,6 +168,14 @@ module.exports = function setupMatches(app, db) {
     const p = m && [...m.players.values()].find((x) => x.token === body.token);
     return { m, p };
   }
+  // تۆکن یان PIN: تۆکن ئەولەویەتە
+  async function checkAuth(phone, b, res) {
+    if (b.token) {
+      if (!(await verifySession(db, phone, String(b.token)))) { fail(res, 403, "تکایە دووبارە بچۆ ژوورەوە."); return null; }
+      return (await db.ref(`users/${phone}`).once("value")).val() || null;
+    }
+    return checkPin(phone, b.pin, res);
+  }
   async function checkPin(phone, pin, res) {
     const tries = attempts.get(phone) || { n: 0, at: Date.now() };
     if (Date.now() - tries.at > 15 * 60 * 1000) { tries.n = 0; tries.at = Date.now(); }
@@ -190,7 +198,7 @@ module.exports = function setupMatches(app, db) {
   route("/api/level3/claim", async (b, res) => {
     const phone = String(b.phone || "");
     if (!/^07\d{9}$/.test(phone)) return fail(res, 400, "داواکاری هەڵەیە");
-    const user = await checkPin(phone, b.pin, res);
+    const user = await checkAuth(phone, b, res);
     if (!user) return;
     const lv = (await db.ref("levels/level3").once("value")).val();
     if (!lv || lv.status === "closed") return fail(res, 409, "خەڵاتی ئەم خولە تەواو بووە.");
@@ -218,7 +226,7 @@ module.exports = function setupMatches(app, db) {
     const level = LEVELS.includes(b.level) ? b.level : null;
     const phone = String(b.phone || "");
     if (!level || !/^07\d{9}$/.test(phone)) return fail(res, 400, "داواکاری هەڵەیە");
-    const user = await checkPin(phone, b.pin, res);
+    const user = await checkAuth(phone, b, res);
     if (!user) return;
     let m = await ensureMatch(level);
     if (!m) {
